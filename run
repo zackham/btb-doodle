@@ -1,0 +1,509 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [[ -f "$PROJECT_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$PROJECT_DIR/.env"
+    set +a
+fi
+
+RUNTIME_PATH="${DOODLE_RUNTIME_PATH:-$HOME/.local/bin:$HOME/.local/share/fnm/node-versions/v20.19.5/installation/bin:$HOME/.local/share/mise/installs/node/20.20.0/bin:/usr/local/bin:/usr/bin:/bin}"
+export PATH="$RUNTIME_PATH:$PATH"
+
+PID_DIR="$PROJECT_DIR/.pids"
+LOG_DIR="$PROJECT_DIR/.logs"
+
+BACKEND_PID="$PID_DIR/backend.pid"
+FRONTEND_PID="$PID_DIR/frontend.pid"
+NGROK_FRONTEND_PID="$PID_DIR/ngrok-frontend.pid"
+NGROK_BACKEND_PID="$PID_DIR/ngrok-backend.pid"
+
+BACKEND_LOG="$LOG_DIR/backend.log"
+FRONTEND_LOG="$LOG_DIR/frontend.log"
+NGROK_FRONTEND_LOG="$LOG_DIR/ngrok-frontend.log"
+NGROK_BACKEND_LOG="$LOG_DIR/ngrok-backend.log"
+
+SERVICE_NAME="${DOODLE_SERVICE_NAME:-btb-doodle}"
+SERVICE_FILE="$HOME/.config/systemd/user/$SERVICE_NAME.service"
+
+NGROK_FRONTEND_DOMAIN="${DOODLE_FRONTEND_DOMAIN:-}"
+NGROK_BACKEND_DOMAIN="${DOODLE_BACKEND_DOMAIN:-}"
+USE_NGROK="${DOODLE_USE_NGROK:-0}"
+HOST="${DOODLE_HOST:-127.0.0.1}"
+FRONTEND_PORT="${DOODLE_FRONTEND_PORT:-5202}"
+BACKEND_PORT="${DOODLE_BACKEND_PORT:-8020}"
+
+mkdir -p "$PID_DIR" "$LOG_DIR"
+
+is_running() {
+    local pid_file="$1"
+    if [[ -f "$pid_file" ]]; then
+        local pid
+        pid="$(cat "$pid_file")"
+        if kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+health_ok() {
+    local url="$1"
+    curl -fsS "$url" >/dev/null 2>&1
+}
+
+ngrok_enabled() {
+    [[ "$USE_NGROK" == "1" && -n "$NGROK_FRONTEND_DOMAIN" && -n "$NGROK_BACKEND_DOMAIN" ]]
+}
+
+frontend_url() {
+    if ngrok_enabled; then
+        echo "https://$NGROK_FRONTEND_DOMAIN"
+    else
+        echo "http://$HOST:$FRONTEND_PORT"
+    fi
+}
+
+backend_url() {
+    if ngrok_enabled; then
+        echo "https://$NGROK_BACKEND_DOMAIN"
+    else
+        echo "http://$HOST:$BACKEND_PORT"
+    fi
+}
+
+systemd_available() {
+    command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+service_installed() {
+    [[ -f "$SERVICE_FILE" ]]
+}
+
+service_active() {
+    systemd_available && systemctl --user is-active --quiet "$SERVICE_NAME.service"
+}
+
+cmd_build() {
+    echo "Building frontend production bundle..."
+    (
+        cd "$PROJECT_DIR/frontend"
+        npm run build
+    )
+    echo "Build complete: $PROJECT_DIR/frontend/dist"
+}
+
+start_backend() {
+    if is_running "$BACKEND_PID"; then
+        echo "Backend already running (pid $(cat "$BACKEND_PID"))"
+        return 0
+    fi
+
+    echo "Starting backend..."
+    (
+        cd "$PROJECT_DIR/backend"
+        setsid uv run uvicorn app.main:app --host "$HOST" --port "$BACKEND_PORT" --proxy-headers \
+            >"$BACKEND_LOG" 2>&1 < /dev/null &
+        echo $! > "$BACKEND_PID"
+    )
+    echo "Backend started (pid $(cat "$BACKEND_PID"), log $BACKEND_LOG)"
+}
+
+start_frontend() {
+    if is_running "$FRONTEND_PID"; then
+        echo "Frontend already running (pid $(cat "$FRONTEND_PID"))"
+        return 0
+    fi
+
+    echo "Starting frontend..."
+    (
+        cd "$PROJECT_DIR/frontend"
+        setsid npm run preview -- --host "$HOST" --port "$FRONTEND_PORT" --strictPort \
+            >"$FRONTEND_LOG" 2>&1 < /dev/null &
+        echo $! > "$FRONTEND_PID"
+    )
+    echo "Frontend started (pid $(cat "$FRONTEND_PID"), log $FRONTEND_LOG)"
+}
+
+start_ngrok() {
+    if ! ngrok_enabled; then
+        echo "ngrok disabled. Set DOODLE_USE_NGROK=1 plus DOODLE_FRONTEND_DOMAIN and DOODLE_BACKEND_DOMAIN to enable tunnels."
+        return 0
+    fi
+
+    if is_running "$NGROK_FRONTEND_PID"; then
+        echo "ngrok (frontend) already running (pid $(cat "$NGROK_FRONTEND_PID"))"
+    elif curl -s http://localhost:4040/api/tunnels 2>/dev/null | grep -q "$NGROK_FRONTEND_DOMAIN"; then
+        echo "ngrok tunnel for $NGROK_FRONTEND_DOMAIN already exists (external process)"
+    else
+        echo "Starting ngrok tunnel (frontend)..."
+        setsid ngrok http "$HOST:$FRONTEND_PORT" --domain="$NGROK_FRONTEND_DOMAIN" \
+            >"$NGROK_FRONTEND_LOG" 2>&1 < /dev/null &
+        echo $! > "$NGROK_FRONTEND_PID"
+        echo "ngrok (frontend) started (pid $!) -> https://$NGROK_FRONTEND_DOMAIN"
+    fi
+
+    sleep 1
+
+    if is_running "$NGROK_BACKEND_PID"; then
+        echo "ngrok (backend) already running (pid $(cat "$NGROK_BACKEND_PID"))"
+    elif curl -s http://localhost:4040/api/tunnels 2>/dev/null | grep -q "$NGROK_BACKEND_DOMAIN"; then
+        echo "ngrok tunnel for $NGROK_BACKEND_DOMAIN already exists (external process)"
+    else
+        echo "Starting ngrok tunnel (backend)..."
+        setsid ngrok http "$HOST:$BACKEND_PORT" --domain="$NGROK_BACKEND_DOMAIN" \
+            >"$NGROK_BACKEND_LOG" 2>&1 < /dev/null &
+        echo $! > "$NGROK_BACKEND_PID"
+        echo "ngrok (backend) started (pid $!) -> https://$NGROK_BACKEND_DOMAIN"
+    fi
+}
+
+stop_service() {
+    local name="$1"
+    local pid_file="$2"
+
+    if [[ -f "$pid_file" ]]; then
+        local pid
+        pid="$(cat "$pid_file")"
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "Stopping $name (pid $pid)..."
+            kill "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+            sleep 1
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -9 "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
+            fi
+            echo "$name stopped"
+        else
+            echo "$name not running"
+        fi
+        rm -f "$pid_file"
+    else
+        echo "$name not running"
+    fi
+}
+
+cmd_start() {
+    if service_installed && systemd_available; then
+        echo "Starting $SERVICE_NAME.service..."
+        systemctl --user start "$SERVICE_NAME.service"
+        echo "Service started. Use './run status' or './run logs'."
+        echo "Frontend: $(frontend_url)"
+        echo "Backend:  $(backend_url)"
+        return 0
+    fi
+
+    cmd_build
+    start_backend
+    start_frontend
+    start_ngrok
+    echo ""
+    echo "Production services started. Use './run status' to check or './run stop' to stop."
+    echo "Frontend: $(frontend_url)"
+    echo "Backend:  $(backend_url)"
+}
+
+cmd_status() {
+    echo "Service Status:"
+    echo "---------------"
+
+    if service_installed && systemd_available; then
+        if service_active; then
+            echo "systemd:  ✓ $SERVICE_NAME.service active"
+        else
+            echo "systemd:  ! $SERVICE_NAME.service installed but not active"
+        fi
+    else
+        echo "systemd:  - not installed"
+    fi
+
+    if is_running "$BACKEND_PID"; then
+        if health_ok "http://$HOST:$BACKEND_PORT/health"; then
+            echo "Backend:  ✓ running, healthy (pid $(cat "$BACKEND_PID"))"
+        else
+            echo "Backend:  ! running, health check pending (pid $(cat "$BACKEND_PID"))"
+        fi
+    else
+        echo "Backend:  ✗ stopped"
+        rm -f "$BACKEND_PID"
+    fi
+
+    if is_running "$FRONTEND_PID"; then
+        if health_ok "http://$HOST:$FRONTEND_PORT/"; then
+            echo "Frontend: ✓ running, healthy (pid $(cat "$FRONTEND_PID"))"
+        else
+            echo "Frontend: ! running, health check pending (pid $(cat "$FRONTEND_PID"))"
+        fi
+    else
+        echo "Frontend: ✗ stopped"
+        rm -f "$FRONTEND_PID"
+    fi
+
+    if ! ngrok_enabled; then
+        echo "ngrok:    - disabled"
+    elif is_running "$NGROK_FRONTEND_PID"; then
+        echo "ngrok-fe: ✓ running (pid $(cat "$NGROK_FRONTEND_PID")) -> https://$NGROK_FRONTEND_DOMAIN"
+    elif curl -s http://localhost:4040/api/tunnels 2>/dev/null | grep -q "$NGROK_FRONTEND_DOMAIN"; then
+        echo "ngrok-fe: ✓ running (external) -> https://$NGROK_FRONTEND_DOMAIN"
+    else
+        echo "ngrok-fe: ✗ stopped"
+        rm -f "$NGROK_FRONTEND_PID"
+    fi
+
+    if ! ngrok_enabled; then
+        :
+    elif is_running "$NGROK_BACKEND_PID"; then
+        echo "ngrok-be: ✓ running (pid $(cat "$NGROK_BACKEND_PID")) -> https://$NGROK_BACKEND_DOMAIN"
+    elif curl -s http://localhost:4040/api/tunnels 2>/dev/null | grep -q "$NGROK_BACKEND_DOMAIN"; then
+        echo "ngrok-be: ✓ running (external) -> https://$NGROK_BACKEND_DOMAIN"
+    else
+        echo "ngrok-be: ✗ stopped"
+        rm -f "$NGROK_BACKEND_PID"
+    fi
+}
+
+cmd_stop() {
+    if service_installed && systemd_available && service_active; then
+        echo "Stopping $SERVICE_NAME.service..."
+        systemctl --user stop "$SERVICE_NAME.service"
+    fi
+    stop_service "ngrok (frontend)" "$NGROK_FRONTEND_PID"
+    stop_service "ngrok (backend)" "$NGROK_BACKEND_PID"
+    stop_service "Frontend" "$FRONTEND_PID"
+    stop_service "Backend" "$BACKEND_PID"
+    echo "All services stopped"
+}
+
+cmd_restart() {
+    if service_installed && systemd_available; then
+        echo "Restarting $SERVICE_NAME.service..."
+        systemctl --user restart "$SERVICE_NAME.service"
+        echo "Service restarted."
+    else
+        cmd_stop
+        echo ""
+        cmd_start
+    fi
+}
+
+cmd_logs() {
+    if service_installed && systemd_available; then
+        journalctl --user -u "$SERVICE_NAME.service" -f
+        return 0
+    fi
+    touch "$BACKEND_LOG" "$FRONTEND_LOG" "$NGROK_FRONTEND_LOG" "$NGROK_BACKEND_LOG"
+    tail -f "$BACKEND_LOG" "$FRONTEND_LOG" "$NGROK_FRONTEND_LOG" "$NGROK_BACKEND_LOG"
+}
+
+cmd_reset_db() {
+    cmd_stop
+    rm -f "$PROJECT_DIR/backend/data/doodle.db" "$PROJECT_DIR"/backend/data/doodle.db-*
+    (
+        cd "$PROJECT_DIR/backend"
+        uv run python -c 'import asyncio; from app.database import init_db; asyncio.run(init_db())'
+    )
+    echo "Database reset at backend/data/doodle.db"
+}
+
+cmd_seed() {
+    (
+        cd "$PROJECT_DIR/backend"
+        uv run python scripts/seed.py
+    )
+}
+
+cmd_foreground() {
+    rm -f "$BACKEND_PID" "$FRONTEND_PID" "$NGROK_FRONTEND_PID" "$NGROK_BACKEND_PID"
+
+    local backend_pid="" frontend_pid="" ngrok_frontend_pid="" ngrok_backend_pid=""
+
+    cleanup() {
+        local pid
+        for pid in "$ngrok_backend_pid" "$ngrok_frontend_pid" "$frontend_pid" "$backend_pid"; do
+            if [[ -n "${pid:-}" ]] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+            fi
+        done
+        for pid in "$ngrok_backend_pid" "$ngrok_frontend_pid" "$frontend_pid" "$backend_pid"; do
+            if [[ -n "${pid:-}" ]]; then
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        rm -f "$BACKEND_PID" "$FRONTEND_PID" "$NGROK_FRONTEND_PID" "$NGROK_BACKEND_PID"
+    }
+    trap cleanup EXIT INT TERM
+
+    echo "Starting backend in production mode..."
+    (
+        cd "$PROJECT_DIR/backend"
+        exec uv run uvicorn app.main:app --host "$HOST" --port "$BACKEND_PORT" --proxy-headers
+    ) >"$BACKEND_LOG" 2>&1 &
+    backend_pid=$!
+    echo "$backend_pid" > "$BACKEND_PID"
+
+    echo "Starting compiled frontend..."
+    (
+        cd "$PROJECT_DIR/frontend"
+        exec npm run preview -- --host "$HOST" --port "$FRONTEND_PORT" --strictPort
+    ) >"$FRONTEND_LOG" 2>&1 &
+    frontend_pid=$!
+    echo "$frontend_pid" > "$FRONTEND_PID"
+
+    if ngrok_enabled; then
+        echo "Starting ngrok tunnel for frontend..."
+        ngrok http "$HOST:$FRONTEND_PORT" --domain="$NGROK_FRONTEND_DOMAIN" \
+            >"$NGROK_FRONTEND_LOG" 2>&1 &
+        ngrok_frontend_pid=$!
+        echo "$ngrok_frontend_pid" > "$NGROK_FRONTEND_PID"
+
+        sleep 1
+
+        echo "Starting ngrok tunnel for backend..."
+        ngrok http "$HOST:$BACKEND_PORT" --domain="$NGROK_BACKEND_DOMAIN" \
+            >"$NGROK_BACKEND_LOG" 2>&1 &
+        ngrok_backend_pid=$!
+        echo "$ngrok_backend_pid" > "$NGROK_BACKEND_PID"
+    fi
+
+    echo "Production stack is running."
+    echo "Frontend: $(frontend_url)"
+    echo "Backend:  $(backend_url)"
+
+    while true; do
+        if ! kill -0 "$backend_pid" 2>/dev/null; then
+            echo "Backend exited; stopping stack so systemd can restart it."
+            exit 1
+        fi
+        if ! kill -0 "$frontend_pid" 2>/dev/null; then
+            echo "Frontend exited; stopping stack so systemd can restart it."
+            exit 1
+        fi
+        if [[ -n "$ngrok_frontend_pid" ]] && ! kill -0 "$ngrok_frontend_pid" 2>/dev/null; then
+            echo "ngrok frontend tunnel exited; stopping stack so systemd can restart it."
+            exit 1
+        fi
+        if [[ -n "$ngrok_backend_pid" ]] && ! kill -0 "$ngrok_backend_pid" 2>/dev/null; then
+            echo "ngrok backend tunnel exited; stopping stack so systemd can restart it."
+            exit 1
+        fi
+        sleep 2
+    done
+}
+
+cmd_install_service() {
+    if ! systemd_available; then
+        echo "systemd --user is not available in this session."
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$SERVICE_FILE")"
+    cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=BTB Doodle production stack
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$PROJECT_DIR
+Environment=PATH=$RUNTIME_PATH
+ExecStartPre=$PROJECT_DIR/run build
+ExecStart=$PROJECT_DIR/run foreground
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
+EOF
+
+    systemctl --user daemon-reload
+    cmd_stop
+    systemctl --user enable --now "$SERVICE_NAME.service"
+    loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+
+    echo "$SERVICE_NAME.service installed and started."
+    echo "Frontend: $(frontend_url)"
+    echo "Backend:  $(backend_url)"
+}
+
+cmd_uninstall_service() {
+    if systemd_available && service_installed; then
+        systemctl --user disable --now "$SERVICE_NAME.service" || true
+        rm -f "$SERVICE_FILE"
+        systemctl --user daemon-reload
+    fi
+    cmd_stop
+    echo "$SERVICE_NAME.service uninstalled."
+}
+
+cmd_help() {
+    echo "Usage: ./run <command>"
+    echo ""
+    echo "Commands:"
+    echo "  build              Compile the frontend production bundle"
+    echo "  start              Start the production stack"
+    echo "  foreground         Run the production stack in the foreground"
+    echo "  stop               Stop all running services"
+    echo "  restart            Restart the production stack"
+    echo "  status             Show running status"
+    echo "  logs               Tail service logs"
+    echo "  install-service    Install and start the restartable user systemd service"
+    echo "  uninstall-service  Stop and remove the user systemd service"
+    echo "  reset-db           Drop and recreate the SQLite database"
+    echo "  seed               Create one demo poll"
+    echo "  help               Show this help message"
+}
+
+case "${1:-}" in
+    build)
+        cmd_build
+        ;;
+    start)
+        cmd_start
+        ;;
+    foreground)
+        cmd_foreground
+        ;;
+    stop)
+        cmd_stop
+        ;;
+    restart)
+        cmd_restart
+        ;;
+    status)
+        cmd_status
+        ;;
+    logs)
+        cmd_logs
+        ;;
+    install-service)
+        cmd_install_service
+        ;;
+    uninstall-service)
+        cmd_uninstall_service
+        ;;
+    reset-db)
+        cmd_reset_db
+        ;;
+    seed)
+        cmd_seed
+        ;;
+    help|--help|-h)
+        cmd_help
+        ;;
+    "")
+        echo "Error: No command specified"
+        cmd_help
+        exit 1
+        ;;
+    *)
+        echo "Error: Unknown command '$1'"
+        cmd_help
+        exit 1
+        ;;
+esac
